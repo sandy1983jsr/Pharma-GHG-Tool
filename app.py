@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 
-# Page configuration
 st.set_page_config(
     page_title="Pharma Manufacturing GHG Tool",
     page_icon="🌱",
@@ -10,9 +9,27 @@ st.set_page_config(
 )
 
 st.title("🌱 Pharmaceutical Manufacturing GHG Emissions Tool")
-st.markdown("Upload production data to estimate Scope 2 emissions from electricity and steam.")
+st.write("Upload Excel files to calculate projected Scope 2 emissions from electricity and steam.")
 
-# Sidebar
+# -------------------------
+# Helper function
+# -------------------------
+
+def clean_columns(df):
+    df.columns = (
+        df.columns
+        .str.strip()
+        .str.replace(" ", "_")
+        .str.replace("-", "_")
+        .str.lower()
+    )
+    return df
+
+
+# -------------------------
+# Sidebar Inputs
+# -------------------------
+
 st.sidebar.header("Emission Factors")
 
 electricity_ef = st.sidebar.number_input(
@@ -25,174 +42,260 @@ steam_ef = st.sidebar.number_input(
     value=0.18
 )
 
-st.sidebar.markdown("---")
-
 st.sidebar.info(
 """
-Cleaning Constants
+Cleaning constants
 
-Electricity consumption = **196.25 kWh/hour**
+Electricity = **196.25 kWh/hour**
 
-Steam consumption = **330 kg/hour**
+Steam = **330 kg/hour**
 """
 )
 
-# Upload product master
-st.subheader("Upload Product Master Data")
+# -------------------------
+# File Upload
+# -------------------------
+
+st.subheader("Upload Excel Files")
 
 product_file = st.file_uploader(
-    "Upload Product Details Excel",
+    "Upload Product Details",
     type=["xlsx"]
 )
 
-# Upload schedule
-st.subheader("Upload Production Schedule")
-
 schedule_file = st.file_uploader(
-    "Upload Production Schedule Excel",
+    "Upload Production Schedule",
     type=["xlsx"]
 )
 
 if product_file and schedule_file:
 
+    # -------------------------
+    # Read files
+    # -------------------------
+
     product_df = pd.read_excel(product_file)
     schedule_df = pd.read_excel(schedule_file)
 
-    st.success("Files uploaded successfully")
+    product_df = clean_columns(product_df)
+    schedule_df = clean_columns(schedule_df)
 
+    # Preview data
+    with st.expander("Preview Uploaded Files"):
+        st.write("Product Master")
+        st.dataframe(product_df.head())
+
+        st.write("Production Schedule")
+        st.dataframe(schedule_df.head())
+
+    # -------------------------
+    # Validate columns
+    # -------------------------
+
+    required_product_cols = [
+        "product_code",
+        "running_hours",
+        "electricity_kwh_per_hour",
+        "steam_kg_per_hour",
+        "batch_size_kg"
+    ]
+
+    for col in required_product_cols:
+        if col not in product_df.columns:
+            st.error(f"Missing column in Product file: {col}")
+            st.stop()
+
+    if "product_code" not in schedule_df.columns:
+        st.error("Production schedule must contain column: product_code")
+        st.stop()
+
+    # -------------------------
     # Merge datasets
+    # -------------------------
+
     df = schedule_df.merge(
         product_df,
-        on="Product_code",
-        how="left"
+        on="product_code",
+        how="left",
+        suffixes=("_schedule", "_product")
     )
 
-    # Manufacturing energy
-    df["Manufacturing_Electricity_kWh"] = (
-        df["Electricity_kWh_per_hour"] * df["Running_hours"]
+    # Ensure product_name exists
+    if "product_name_schedule" in df.columns:
+        df["product_name"] = df["product_name_schedule"]
+
+    elif "product_name_product" in df.columns:
+        df["product_name"] = df["product_name_product"]
+
+    else:
+        df["product_name"] = df["product_code"]
+
+    # Cleaning time default
+    if "cleaning_time" not in df.columns:
+        df["cleaning_time"] = 0
+
+    # Convert date
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+
+    # -------------------------
+    # Manufacturing Energy
+    # -------------------------
+
+    df["manufacturing_electricity_kwh"] = (
+        df["electricity_kwh_per_hour"] * df["running_hours"]
     )
 
-    df["Manufacturing_Steam_kg"] = (
-        df["Steam_kg_per_hour"] * df["Running_hours"]
+    df["manufacturing_steam_kg"] = (
+        df["steam_kg_per_hour"] * df["running_hours"]
     )
 
-    # Cleaning energy
-    df["Cleaning_Electricity_kWh"] = (
-        df["Cleaning_time"] * 196.25
+    # -------------------------
+    # Cleaning Energy
+    # -------------------------
+
+    df["cleaning_electricity_kwh"] = df["cleaning_time"] * 196.25
+    df["cleaning_steam_kg"] = df["cleaning_time"] * 330
+
+    # -------------------------
+    # Total Energy
+    # -------------------------
+
+    df["total_electricity_kwh"] = (
+        df["manufacturing_electricity_kwh"]
+        + df["cleaning_electricity_kwh"]
     )
 
-    df["Cleaning_Steam_kg"] = (
-        df["Cleaning_time"] * 330
+    df["total_steam_kg"] = (
+        df["manufacturing_steam_kg"]
+        + df["cleaning_steam_kg"]
     )
 
-    # Total energy
-    df["Total_Electricity_kWh"] = (
-        df["Manufacturing_Electricity_kWh"]
-        + df["Cleaning_Electricity_kWh"]
-    )
-
-    df["Total_Steam_kg"] = (
-        df["Manufacturing_Steam_kg"]
-        + df["Cleaning_Steam_kg"]
-    )
-
+    # -------------------------
     # Emissions
-    df["Electricity_Emissions_kgCO2"] = (
-        df["Total_Electricity_kWh"] * electricity_ef
-    )
+    # -------------------------
 
-    df["Steam_Emissions_kgCO2"] = (
-        df["Total_Steam_kg"] * steam_ef
-    )
+    df["electricity_emissions_kg"] = df["total_electricity_kwh"] * electricity_ef
+    df["steam_emissions_kg"] = df["total_steam_kg"] * steam_ef
 
-    df["Total_Emissions_tCO2"] = (
-        df["Electricity_Emissions_kgCO2"]
-        + df["Steam_Emissions_kgCO2"]
+    df["total_emissions_tco2"] = (
+        df["electricity_emissions_kg"]
+        + df["steam_emissions_kg"]
     ) / 1000
 
+    # -------------------------
+    # Emission Intensity
+    # -------------------------
+
+    df["emissions_per_kg_product"] = (
+        df["total_emissions_tco2"] / df["batch_size_kg"]
+    )
+
+    # -------------------------
     # KPIs
+    # -------------------------
+
     st.subheader("Key Metrics")
 
-    total_emissions = df["Total_Emissions_tCO2"].sum()
-    total_electricity = df["Total_Electricity_kWh"].sum()
-    total_steam = df["Total_Steam_kg"].sum()
+    total_emissions = df["total_emissions_tco2"].sum()
+    total_electricity = df["total_electricity_kwh"].sum()
+    total_steam = df["total_steam_kg"].sum()
 
     col1, col2, col3 = st.columns(3)
 
-    col1.metric("Total Emissions (tCO2)", round(total_emissions,2))
-    col2.metric("Total Electricity (kWh)", round(total_electricity,0))
-    col3.metric("Total Steam (kg)", round(total_steam,0))
+    col1.metric("Total Emissions (tCO₂)", round(total_emissions, 2))
+    col2.metric("Electricity Consumption (kWh)", round(total_electricity, 0))
+    col3.metric("Steam Consumption (kg)", round(total_steam, 0))
 
-    st.markdown("---")
+    st.divider()
 
-    # Emissions by product
+    # -------------------------
+    # Emissions by Product
+    # -------------------------
+
     product_emissions = (
-        df.groupby("Product_name")["Total_Emissions_tCO2"]
+        df.groupby("product_name")["total_emissions_tco2"]
         .sum()
         .reset_index()
     )
 
     fig1 = px.bar(
         product_emissions,
-        x="Product_name",
-        y="Total_Emissions_tCO2",
+        x="product_name",
+        y="total_emissions_tco2",
         title="Emissions by Product",
-        color="Total_Emissions_tCO2",
+        color="total_emissions_tco2",
         template="plotly_white"
     )
 
     st.plotly_chart(fig1, use_container_width=True)
 
-    # Emissions by date
-    date_emissions = (
-        df.groupby("Date")["Total_Emissions_tCO2"]
-        .sum()
-        .reset_index()
-    )
+    # -------------------------
+    # Emissions by Date
+    # -------------------------
 
-    fig2 = px.line(
-        date_emissions,
-        x="Date",
-        y="Total_Emissions_tCO2",
-        title="Emissions by Production Date",
-        template="plotly_white"
-    )
+    if "date" in df.columns:
 
-    st.plotly_chart(fig2, use_container_width=True)
+        date_emissions = (
+            df.groupby("date")["total_emissions_tco2"]
+            .sum()
+            .reset_index()
+        )
 
-    # Manufacturing vs Cleaning
-    cleaning = df["Cleaning_Electricity_kWh"].sum()
-    manufacturing = df["Manufacturing_Electricity_kWh"].sum()
+        fig2 = px.line(
+            date_emissions,
+            x="date",
+            y="total_emissions_tco2",
+            title="Daily Emissions",
+            template="plotly_white"
+        )
+
+        st.plotly_chart(fig2, use_container_width=True)
+
+    # -------------------------
+    # Cleaning vs Manufacturing
+    # -------------------------
 
     energy_mix = pd.DataFrame({
-        "Source": ["Manufacturing","Cleaning"],
-        "Electricity_kWh":[manufacturing,cleaning]
+
+        "Source": ["Manufacturing", "Cleaning"],
+
+        "Electricity_kWh": [
+            df["manufacturing_electricity_kwh"].sum(),
+            df["cleaning_electricity_kwh"].sum()
+        ]
+
     })
 
     fig3 = px.pie(
         energy_mix,
         names="Source",
         values="Electricity_kWh",
-        title="Manufacturing vs Cleaning Electricity Consumption"
+        title="Manufacturing vs Cleaning Electricity"
     )
 
     st.plotly_chart(fig3, use_container_width=True)
 
-    st.markdown("---")
+    # -------------------------
+    # Detailed Table
+    # -------------------------
 
-    st.subheader("Detailed Calculation Table")
+    st.subheader("Detailed Results")
 
     st.dataframe(df)
 
-    # Download button
+    # -------------------------
+    # Download Results
+    # -------------------------
+
     csv = df.to_csv(index=False)
 
     st.download_button(
-        "Download Results CSV",
-        csv,
-        "GHG_emissions_results.csv",
-        "text/csv"
+        label="Download Results CSV",
+        data=csv,
+        file_name="ghg_emissions_results.csv",
+        mime="text/csv"
     )
 
 else:
-    st.info("Please upload both Excel files to run the analysis.")
+    st.info("Upload both Excel files to start analysis.")
